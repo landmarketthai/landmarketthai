@@ -5,7 +5,7 @@ import { populatedArchivePaths } from "@/lib/public-seo";
 import { SITE_URL } from "@/lib/constants/site";
 import { isPublishedDemand } from "@/components/demand/BuyerDemandList";
 
-export const revalidate = 300;
+export const revalidate = 3600;
 // ponytail: single sitemap capped at 50k URLs; shard when inventory approaches the limit.
 
 async function getSitemapDemands(capacity: number) {
@@ -22,8 +22,9 @@ async function getSitemapDemands(capacity: number) {
 
 export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   const [listings, posts] = await Promise.all([
-    getPublicInventory().catch(() => []),
-    getPublishedPosts({ limit: 100 }).catch(() => []),
+    // A failed read must throw: Next then keeps serving the last good sitemap instead of caching an empty one.
+    getPublicInventory(),
+    getPublishedPosts({ limit: 100 }),
   ]);
   const paths = ["", "/land", "/search", "/sell", "/buy-request", "/become-partner",
     "/how-it-works", "/about", "/contact", "/privacy", "/terms",

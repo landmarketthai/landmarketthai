@@ -1,5 +1,5 @@
 import { isPropertyType } from "@/lib/marketplace/presentation";
-import { unstable_cache } from "next/cache";
+import { publicRead } from "@/lib/public-cache";
 import { getSqlIfConfigured } from "@/lib/neon/server";
 import type {
   BlogPost,
@@ -149,136 +149,60 @@ const LAND_SELECT = `
   left join land_images i on i.land_id = l.id
 `;
 
-async function publicListingRows(opts?: {
-  province_slug?: string;
-  land_type?: string;
-  limit?: number;
-  offset?: number;
-}) {
+// ponytail: the data cache rejects entries over 2 MB; lower this if listings grow past ~20 KB each.
+const LISTING_PAGE_SIZE = 100;
+
+// Every public listing read derives from these pages, so one database visit warms the homepage,
+// archives, detail pages, search, footer and sitemap together.
+const readListingPage = publicRead("public-listings", "neon-public-listings-v3", async (offset: number) => {
   const sql = getSqlIfConfigured();
-  if (!sql) return [];
-
-  const limit = Math.min(Math.max(opts?.limit ?? 100, 1), 100);
-  const offset = Math.max(opts?.offset ?? 0, 0);
-
-  if (opts?.province_slug && opts?.land_type) {
-    return sql.query(
+  if (!sql) return { lands: [], seedSlugsInDb: [] };
+  const [rows, seedRows] = await Promise.all([
+    sql.query(
       `${LAND_SELECT}
        where l.status in ('active', 'reserved', 'sold') and l.deleted_at is null
-         and p.slug = $1 and l.land_type = $2
        group by l.id, p.id
        order by case when l.status = 'active' then 0 else 1 end, l.is_featured desc, l.created_at desc, l.id
-       limit $3 offset $4`,
-      [opts.province_slug, opts.land_type, limit, offset],
-    );
-  }
+       limit $1 offset $2`,
+      [LISTING_PAGE_SIZE, offset],
+    ),
+    // Any row, including hidden ones: a seed must never stand in for a listing the database owns.
+    offset === 0
+      ? sql.query(`select slug from lands where slug = any($1::text[])`, [SEED_PUBLIC_LISTINGS.map((property) => property.slug)])
+      : [],
+  ]);
+  return {
+    lands: rows.map(normalizeLand).map(enrichKnownListingCoordinates),
+    seedSlugsInDb: seedRows.map((row) => String((row as Record<string, unknown>).slug)),
+  };
+});
 
-  if (opts?.province_slug) {
-    return sql.query(
-      `${LAND_SELECT}
-       where l.status in ('active', 'reserved', 'sold') and l.deleted_at is null and p.slug = $1
-       group by l.id, p.id
-       order by case when l.status = 'active' then 0 else 1 end, l.is_featured desc, l.created_at desc, l.id
-       limit $2 offset $3`,
-      [opts.province_slug, limit, offset],
-    );
-  }
-
-  if (opts?.land_type) {
-    return sql.query(
-      `${LAND_SELECT}
-       where l.status in ('active', 'reserved', 'sold') and l.deleted_at is null and l.land_type = $1
-       group by l.id, p.id
-       order by case when l.status = 'active' then 0 else 1 end, l.is_featured desc, l.created_at desc, l.id
-       limit $2 offset $3`,
-      [opts.land_type, limit, offset],
-    );
-  }
-
-  return sql.query(
-    `${LAND_SELECT}
-     where l.status in ('active', 'reserved', 'sold') and l.deleted_at is null
-     group by l.id, p.id
-     order by case when l.status = 'active' then 0 else 1 end, l.is_featured desc, l.created_at desc, l.id
-     limit $1 offset $2`,
-    [limit, offset],
-  );
+export async function getPublicListings({ offset = 0 }: { offset?: number } = {}): Promise<Land[]> {
+  return (await readListingPage(offset)).lands;
 }
 
-const PUBLIC_LISTINGS_CACHE_SECONDS = 60;
-
-const getCachedPublicListings = unstable_cache(
-  async (
-    provinceSlug: string | null,
-    landType: string | null,
-    limit: number,
-    offset: number,
-  ): Promise<Land[]> => {
-    const rows = await publicListingRows({
-      province_slug: provinceSlug ?? undefined,
-      land_type: landType ?? undefined,
-      limit,
-      offset,
-    });
-    return rows.map(normalizeLand).map(enrichKnownListingCoordinates);
-  },
-  ["neon-public-listings-v2"],
-  { revalidate: PUBLIC_LISTINGS_CACHE_SECONDS },
-);
-
-export async function getPublicListings(opts?: {
-  province_slug?: string;
-  land_type?: string;
-  limit?: number;
-  offset?: number;
-}): Promise<Land[]> {
-  const limit = Math.min(Math.max(opts?.limit ?? 100, 1), 100);
-  const offset = Math.max(opts?.offset ?? 0, 0);
-
-  return getCachedPublicListings(
-    opts?.province_slug ?? null,
-    opts?.land_type ?? null,
-    limit,
-    offset,
-  );
+/** All active, reserved and sold listings, plus which canonical seeds the database already owns. */
+async function readPublicLands(): Promise<{ lands: Land[]; seedSlugsInDb: string[] }> {
+  const { lands: first, seedSlugsInDb } = await readListingPage(0);
+  const lands = [...first];
+  for (let size = first.length, offset = LISTING_PAGE_SIZE; size === LISTING_PAGE_SIZE; offset += LISTING_PAGE_SIZE) {
+    const page = await getPublicListings({ offset });
+    lands.push(...page);
+    size = page.length;
+  }
+  return { lands, seedSlugsInDb };
 }
 
 export async function getFeaturedListings(limit = 6): Promise<Land[]> {
-  const sql = getSqlIfConfigured();
   const safeLimit = Math.min(Math.max(limit, 1), 50);
-  let dbListings: Land[] = [];
-  if (!sql) return sortSeedListings(SEED_PUBLIC_LISTINGS.filter(land => land.is_featured)).slice(0, safeLimit);
-
-  if (sql) {
-    const rows = await sql.query(
-      `${LAND_SELECT}
-       where l.status in ('active', 'reserved', 'sold') and l.deleted_at is null and l.is_featured = true
-       group by l.id, p.id
-       order by case when l.status = 'active' then 0 else 1 end, l.created_at desc, l.id
-       limit $1`,
-      [safeLimit],
-    );
-    dbListings = rows.map(normalizeLand);
-  }
-
-  return sortSeedListings(dbListings)
-    .filter((land) => land.is_featured)
-    .slice(0, safeLimit);
+  if (!getSqlIfConfigured()) return sortSeedListings(SEED_PUBLIC_LISTINGS.filter(land => land.is_featured)).slice(0, safeLimit);
+  const { lands } = await readPublicLands();
+  return sortSeedListings(lands.filter((land) => land.is_featured).slice(0, safeLimit));
 }
 
 export async function getListingByRef(publicRef: number): Promise<Land | null> {
-  const sql = getSqlIfConfigured();
-  if (!sql) return null;
-
-  const rows = await sql.query(
-    `${LAND_SELECT}
-     where l.public_ref = $1 and l.status in ('active', 'reserved', 'sold') and l.deleted_at is null
-     group by l.id, p.id
-     limit 1`,
-    [publicRef],
-  );
-
-  return rows[0] ? normalizeLand(rows[0]) : null;
+  if (!getSqlIfConfigured()) return null;
+  return (await readPublicLands()).lands.find((land) => land.public_ref === publicRef) ?? null;
 }
 
 export async function getRelatedListings(land: Land, limit = 4): Promise<Land[]> {
@@ -299,11 +223,17 @@ export async function getRelatedListings(land: Land, limit = 4): Promise<Land[]>
   return rows.map(normalizeLand);
 }
 
-export async function getPersistedProvinces(): Promise<Province[]> {
+// Reference data seeded by migrations, so it can outlive the listing TTL.
+const readProvinces = publicRead("public-provinces", "neon-provinces-v1", async (): Promise<Province[]> => {
   const sql = getSqlIfConfigured();
-  if (!sql) throw new Error("Province database unavailable");
+  if (!sql) return [];
   const rows = await sql`select * from provinces order by name_th`;
-  return rows.map(normalizeProvince).filter((row): row is Province => Boolean(row) && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(row!.id));
+  return rows.map(normalizeProvince).filter((row): row is Province => Boolean(row));
+}, 86_400);
+
+export async function getPersistedProvinces(): Promise<Province[]> {
+  if (!getSqlIfConfigured()) throw new Error("Province database unavailable");
+  return (await readProvinces()).filter((row) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(row.id));
 }
 
 export async function getAllProvinces(): Promise<Province[]> {
@@ -311,31 +241,16 @@ export async function getAllProvinces(): Promise<Province[]> {
     .map((property) => property.province)
     .filter((province): province is Province => Boolean(province))
     .filter((province, index, provinces) => provinces.findIndex((item) => item.slug === province.slug) === index);
-  const sql = getSqlIfConfigured();
-  if (!sql) return seedProvinces;
+  if (!getSqlIfConfigured()) return seedProvinces;
 
-  const rows = await sql`select * from provinces order by name_th`;
-  const dbProvinces = rows
-    .map((row) => normalizeProvince(row))
-    .filter((row): row is Province => Boolean(row));
+  const dbProvinces = await readProvinces();
   const dbSlugs = new Set(dbProvinces.map((province) => province.slug));
   return [...dbProvinces, ...seedProvinces.filter((province) => !dbSlugs.has(province.slug))];
 }
 
-const getCachedProvinceBySlug = unstable_cache(
-  async (slug: string): Promise<Province | null> => {
-    const sql = getSqlIfConfigured();
-    if (!sql) return null;
-
-    const rows = await sql`select * from provinces where slug = ${slug} limit 1`;
-    return rows[0] ? normalizeProvince(rows[0]) ?? null : null;
-  },
-  ["neon-province-by-slug-v1"],
-  { revalidate: 3600 },
-);
-
 export async function getProvinceBySlug(slug: string): Promise<Province | null> {
-  return getCachedProvinceBySlug(slug);
+  if (!getSqlIfConfigured()) return null;
+  return (await readProvinces()).find((province) => province.slug === slug) ?? null;
 }
 
 function normalizeDemand(value: unknown): BuyerDemand {
@@ -385,34 +300,44 @@ const PUBLIC_DEMAND_WHERE = `d.status = 'published' and d.is_public = true
   and d.reviewed_at is not null and d.reviewed_by = 'reviewed'
   and nullif(trim(d.slug), '') is not null`;
 
-export async function getActiveDemands(limit = 20, offset = 0): Promise<BuyerDemand[]> {
+const DEMAND_PAGE_SIZE = 500;
+
+const readDemandPage = publicRead("public-demands", "neon-public-demands-v1", async (offset: number): Promise<BuyerDemand[]> => {
   const sql = getSqlIfConfigured();
   if (!sql) throw new Error("Buyer demand database unavailable");
-
-  const safeLimit = Number.isFinite(limit) ? Math.min(Math.max(Math.trunc(limit), 1), 5000) : 20;
   const rows = await sql.query(
     `${PUBLIC_DEMAND_SELECT}
      where ${PUBLIC_DEMAND_WHERE}
      order by d.published_at desc,d.id
      limit $1 offset $2`,
-    [safeLimit, Number.isSafeInteger(offset) && offset >= 0 ? offset : 0],
+    [DEMAND_PAGE_SIZE, offset],
   );
-
   return rows.map(normalizeDemand);
+});
+
+export async function getActiveDemands(limit = 20, offset = 0): Promise<BuyerDemand[]> {
+  if (!getSqlIfConfigured()) throw new Error("Buyer demand database unavailable");
+
+  const safeLimit = Number.isFinite(limit) ? Math.min(Math.max(Math.trunc(limit), 1), 5000) : 20;
+  const start = Number.isSafeInteger(offset) && offset >= 0 ? offset : 0;
+  const demands: BuyerDemand[] = [];
+  // Walk from the first page and stop at the end of the data, so an arbitrary ?page= never reaches the database.
+  for (let pageOffset = 0; pageOffset < start + safeLimit; pageOffset += DEMAND_PAGE_SIZE) {
+    const page = await readDemandPage(pageOffset);
+    demands.push(...page.slice(Math.max(0, start - pageOffset), start + safeLimit - pageOffset));
+    if (page.length < DEMAND_PAGE_SIZE) break;
+  }
+  return demands;
 }
 
 export async function getDemandBySlug(slug: string): Promise<BuyerDemand | null> {
-  const sql = getSqlIfConfigured();
-  if (!sql) throw new Error("Buyer demand database unavailable");
-
-  const rows = await sql.query(
-    `${PUBLIC_DEMAND_SELECT}
-     where ${PUBLIC_DEMAND_WHERE} and d.slug = $1
-     limit 1`,
-    [slug],
-  );
-
-  return rows[0] ? normalizeDemand(rows[0]) : null;
+  if (!getSqlIfConfigured()) throw new Error("Buyer demand database unavailable");
+  for (let offset = 0; ; offset += DEMAND_PAGE_SIZE) {
+    const page = await readDemandPage(offset);
+    const demand = page.find((row) => row.slug === slug);
+    if (demand) return demand;
+    if (page.length < DEMAND_PAGE_SIZE) return null;
+  }
 }
 
 function normalizePost(value: unknown): BlogPost {
@@ -447,41 +372,26 @@ function normalizePost(value: unknown): BlogPost {
   };
 }
 
-export async function getPublishedPosts(opts?: {
-  category_slug?: string;
-  limit?: number;
-}): Promise<BlogPost[]> {
+const POST_LIST_SIZE = 100;
+
+const readPosts = publicRead("public-posts", "neon-public-posts-v1", async (): Promise<BlogPost[]> => {
   const sql = getSqlIfConfigured();
   if (!sql) return [];
-
-  const safeLimit = Math.min(Math.max(opts?.limit ?? 100, 1), 100);
-  const rows = opts?.category_slug
-    ? await sql.query(
-        `select b.*, case when c.id is null then null else to_jsonb(c.*) end as category
-         from blog_posts b
-         join categories c on c.id = b.category_id
-         where b.status = 'published' and c.slug = $1
-         order by b.published_at desc nulls last
-         limit $2`,
-        [opts.category_slug, safeLimit],
-      )
-    : await sql.query(
-        `select b.*, case when c.id is null then null else to_jsonb(c.*) end as category
-         from blog_posts b
-         left join categories c on c.id = b.category_id
-         where b.status = 'published'
-         order by b.published_at desc nulls last
-         limit $1`,
-        [safeLimit],
-      );
-
+  const rows = await sql.query(
+    `select b.*, case when c.id is null then null else to_jsonb(c.*) end as category
+     from blog_posts b
+     left join categories c on c.id = b.category_id
+     where b.status = 'published'
+     order by b.published_at desc nulls last
+     limit $1`,
+    [POST_LIST_SIZE],
+  );
   return rows.map(normalizePost);
-}
+});
 
-export async function getPostBySlug(slug: string): Promise<BlogPost | null> {
+const readPostBySlug = publicRead("public-posts", "neon-public-post-by-slug-v1", async (slug: string): Promise<BlogPost | null> => {
   const sql = getSqlIfConfigured();
   if (!sql) return null;
-
   const rows = await sql.query(
     `select b.*, case when c.id is null then null else to_jsonb(c.*) end as category
      from blog_posts b
@@ -490,8 +400,20 @@ export async function getPostBySlug(slug: string): Promise<BlogPost | null> {
      limit 1`,
     [slug],
   );
-
   return rows[0] ? normalizePost(rows[0]) : null;
+});
+
+export async function getPublishedPosts(opts?: { limit?: number }): Promise<BlogPost[]> {
+  if (!getSqlIfConfigured()) return [];
+  return (await readPosts()).slice(0, Math.min(Math.max(opts?.limit ?? POST_LIST_SIZE, 1), POST_LIST_SIZE));
+}
+
+export async function getPostBySlug(slug: string): Promise<BlogPost | null> {
+  if (!getSqlIfConfigured()) return null;
+  const posts = await readPosts();
+  const listed = posts.find((post) => post.slug === slug);
+  // A short list is the complete list, so an unknown slug needs no lookup of its own.
+  return listed ?? (posts.length < POST_LIST_SIZE ? null : readPostBySlug(slug));
 }
 
 function enrichKnownListingCoordinates(property: Land): Land {
@@ -507,122 +429,92 @@ function enrichKnownListingCoordinates(property: Land): Land {
   };
 }
 
+/**
+ * Public search runs in memory over the cached listings, so filters and map panning do not query
+ * the database. `persistedOnly` (buyer matching, straight after a write) reads the live database.
+ */
 export async function searchProperties(filters: PropertySearchFilters = {}, options: { persistedOnly?: boolean } = {}): Promise<Land[]> {
-  const sql = getSqlIfConfigured();
-  if (options.persistedOnly && !sql) throw new Error("Property database unavailable");
   const limit = Math.min(Math.max(filters.limit ?? 24, 1), 100);
   const offset = Math.min(Math.max(filters.offset ?? 0, 0), MAX_SEARCH_OFFSET);
-  const needed = offset + limit;
-  const seedSlugs = SEED_PUBLIC_LISTINGS.map((property) => property.slug);
+  const candidates = options.persistedOnly
+    ? await livePropertyMatches(filters, offset + limit)
+    : (await publicSearchCandidates()).filter((property) => propertyMatchesSearchFilters(property, filters));
+  return sortPropertyResults(candidates, filters.sort).slice(offset, offset + limit);
+}
 
-  let dbMatches: Land[] = [];
-  const dbSlugs = new Set<string>();
-  if (sql) {
-    try {
-      const params: unknown[] = [];
-      const add = (value: unknown) => {
-        params.push(value);
-        return `$${params.length}`;
-      };
-      // All predicates run in SQL (V2 columns via to_jsonb), ordered exactly like sortPropertyResults,
-      // so paging candidates can never hide a match behind a fixed window.
-      const where = propertySearchSqlClauses(filters, add, seedSlugs).join(" and ");
-      const order = propertySqlOrder(filters.sort);
-      const fetchPage = async (pageLimit: number, pageOffset: number) => {
-        const rows = (await sql.query(
-          `with page as (
-             select l.id, row_number() over (order by ${order}) as rn
-             from lands l join provinces p on p.id = l.province_id
-             where ${where}
-             order by ${order}
-             limit ${pageLimit} offset ${pageOffset}
-           )
-           ${LAND_SELECT}
-           join page on page.id = l.id
-           group by l.id, p.id, page.rn
-           order by page.rn`,
-          params,
-        )) as Record<string, unknown>[];
-        return rows.map(normalizeLand).map(enrichKnownListingCoordinates);
-      };
-      const [matches, seedRows] = await Promise.all([
-        // Page size covers the request plus every seed-backed row the in-memory re-check may drop.
-        collectOrderedMatches(fetchPage, (property) => propertyMatchesSearchFilters(property, filters), needed, needed + seedSlugs.length),
-        sql.query(
-          `select slug from lands where slug = any($1::text[])`,
-          [seedSlugs],
-        ) as Promise<Record<string, unknown>[]>,
-      ]);
-      dbMatches = matches;
-      for (const row of seedRows) dbSlugs.add(String(row.slug));
-    } catch (error) {
-      if (options.persistedOnly) throw error;
-      console.error("[searchProperties] database search failed; using canonical seed listings", error);
-      dbMatches = [];
-      dbSlugs.clear();
-    }
+/** Cached listings plus the canonical seeds the database does not own; seeds alone during an outage. */
+async function publicSearchCandidates(): Promise<Land[]> {
+  if (!getSqlIfConfigured()) return SEED_PUBLIC_LISTINGS;
+  try {
+    const { lands, seedSlugsInDb } = await readPublicLands();
+    return [...lands, ...SEED_PUBLIC_LISTINGS.filter((property) => !seedSlugsInDb.includes(property.slug))];
+  } catch (error) {
+    console.error("[searchProperties] database search failed; using canonical seed listings", error);
+    return SEED_PUBLIC_LISTINGS;
   }
+}
 
-  // A public DB row always replaces its canonical seed, even when the DB row does not match.
-  const matchingSeeds = (options.persistedOnly ? [] : SEED_PUBLIC_LISTINGS)
-    .filter((property) => !dbSlugs.has(property.slug))
-    .filter((property) => propertyMatchesSearchFilters(property, filters));
-
-  return sortPropertyResults([...dbMatches, ...matchingSeeds], filters.sort).slice(offset, offset + limit);
+async function livePropertyMatches(filters: PropertySearchFilters, needed: number): Promise<Land[]> {
+  const sql = getSqlIfConfigured();
+  if (!sql) throw new Error("Property database unavailable");
+  const seedSlugs = SEED_PUBLIC_LISTINGS.map((property) => property.slug);
+  const params: unknown[] = [];
+  const add = (value: unknown) => {
+    params.push(value);
+    return `$${params.length}`;
+  };
+  // All predicates run in SQL (V2 columns via to_jsonb), ordered exactly like sortPropertyResults,
+  // so paging candidates can never hide a match behind a fixed window.
+  const where = propertySearchSqlClauses(filters, add, seedSlugs).join(" and ");
+  const order = propertySqlOrder(filters.sort);
+  const fetchPage = async (pageLimit: number, pageOffset: number) => {
+    const rows = (await sql.query(
+      `with page as (
+         select l.id, row_number() over (order by ${order}) as rn
+         from lands l join provinces p on p.id = l.province_id
+         where ${where}
+         order by ${order}
+         limit ${pageLimit} offset ${pageOffset}
+       )
+       ${LAND_SELECT}
+       join page on page.id = l.id
+       group by l.id, p.id, page.rn
+       order by page.rn`,
+      params,
+    )) as Record<string, unknown>[];
+    return rows.map(normalizeLand).map(enrichKnownListingCoordinates);
+  };
+  // Page size covers the request plus every seed-backed row the in-memory re-check may drop.
+  return collectOrderedMatches(fetchPage, (property) => propertyMatchesSearchFilters(property, filters), needed, needed + seedSlugs.length);
 }
 
 /** Province -> district -> subdistrict options taken only from public listing data. */
 export async function getLocationOptions(): Promise<LocationOption[]> {
-  const sql = getSqlIfConfigured();
-  let rows: Record<string, unknown>[] = [];
-  if (sql) {
+  let lands: Land[] = [];
+  if (getSqlIfConfigured()) {
     try {
-      // to_jsonb keeps this query valid on schemas that predate the subdistrict column.
-      rows = (await sql.query(
-        `select distinct p.slug as province_slug, p.name_th as province_name,
-           to_jsonb(l) ->> 'district' as district, to_jsonb(l) ->> 'subdistrict' as subdistrict
-         from lands l join provinces p on p.id = l.province_id
-         where l.status in ('active', 'sold') and l.deleted_at is null`,
-        [],
-      )) as Record<string, unknown>[];
+      lands = (await readPublicLands()).lands.filter((land) => land.status !== "reserved");
     } catch (error) {
       console.error("[getLocationOptions] database lookup failed; using seed locations", error);
     }
   }
-  return buildLocationOptions([
-    ...rows.map((row) => ({
-      province_slug: stringOrNull(row.province_slug),
-      province_name: stringOrNull(row.province_name),
-      district: stringOrNull(row.district),
-      subdistrict: stringOrNull(row.subdistrict),
-    })),
-    ...SEED_PUBLIC_LISTINGS.map((property) => ({
-      province_slug: property.province?.slug,
-      province_name: property.province?.name_th,
-      district: property.district,
-      subdistrict: property.subdistrict,
-    })),
-  ]);
+  return buildLocationOptions([...lands, ...SEED_PUBLIC_LISTINGS].map((property) => ({
+    province_slug: property.province?.slug,
+    province_name: property.province?.name_th,
+    district: property.district,
+    subdistrict: property.subdistrict,
+  })));
 }
 
 export async function getListingBySlug(slug: string): Promise<Land | null> {
   const seed = SEED_PUBLIC_LISTINGS.find((property) => property.slug === slug) ?? null;
-  const sql = getSqlIfConfigured();
-  if (!sql) return seed;
+  if (!getSqlIfConfigured()) return seed;
 
   try {
-    const rows = await sql.query(
-      `${LAND_SELECT}
-       where l.slug = $1
-       group by l.id, p.id
-       limit 1`,
-      [slug],
-    );
-    if (!rows[0]) return seed;
-    const row = rows[0] as Record<string, unknown>;
-    if (row.deleted_at || (row.status !== "active" && row.status !== "sold")) return null;
-
-    const property = enrichKnownListingCoordinates(normalizeLand(rows[0]));
+    const { lands, seedSlugsInDb } = await readPublicLands();
+    const property = lands.find((land) => land.slug === slug);
+    if (!property) return seedSlugsInDb.includes(slug) ? null : seed;
+    if (property.status !== "active" && property.status !== "sold") return null;
     if (!seed) return property;
     return {
       ...property,

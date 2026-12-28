@@ -58,7 +58,7 @@ test("sqm criteria persist in linked lead JSON and return as numeric admin and a
     assert.equal(admin?.min_size_rai, 1);
   }
   const queries = loadSource<typeof import("./neon/queries.ts")>("./neon/queries.ts", {
-    "next/cache": { unstable_cache: (fn: unknown) => fn },
+    "@/lib/public-cache": { publicRead: (_tag: string, _key: string, read: unknown) => read },
     "@/lib/neon/server": { getSqlIfConfigured: () => ({ query: async (sql: string) => {
       assert.match(sql, /r\.status = 'published' and r\.consent_pdpa and r\.consent_public/);
       assert.match(sql, /l\.consent_pdpa and l\.consent_at is not null/);
@@ -79,9 +79,9 @@ test("sqm criteria persist in linked lead JSON and return as numeric admin and a
 test("public normalization preserves all canonical types and never calls unknown types land", async () => {
   let row: Record<string, unknown> = {};
   const queries = loadSource<typeof import("./neon/queries.ts")>("./neon/queries.ts", {
-    "next/cache": { unstable_cache: (fn: unknown) => fn },
-    "@/lib/neon/server": { getSqlIfConfigured: () => ({ query: async () => [row] }) },
-    "@/lib/seed-listings": {}, "@/lib/marketplace/search-sort": {},
+    "@/lib/public-cache": { publicRead: (_tag: string, _key: string, read: unknown) => read },
+    "@/lib/neon/server": { getSqlIfConfigured: () => ({ query: async () => [{ public_ref: 1, ...row }] }) },
+    "@/lib/seed-listings": { SEED_PUBLIC_LISTINGS: [] }, "@/lib/marketplace/search-sort": {},
     "@/lib/marketplace/verification": { normalizeVerificationStatus }, "@/lib/marketplace/search-filters": {},
   });
   for (const property_type of presentation.PROPERTY_TYPES) {
@@ -145,7 +145,7 @@ test("all admin API handlers return JSON 401 for no session and 403 for a forbid
   let user: { id: string; email: string; emailVerified: boolean } | null = null;
   const modules = {
     "next/server": { NextResponse: { json: (body: unknown, options: { status?: number }) => ({ body, status: options.status ?? 200 }) } },
-    zod: { z }, "next/cache": { revalidatePath: () => {} },
+    zod: { z }, "next/cache": { revalidatePath: () => {} }, "@/lib/public-cache": { invalidatePublic: () => {} },
     "@/lib/auth/admin": { getSessionUser: async () => user, isAdminUserAllowed: () => false },
     "@/lib/neon/marketplace": {}, "@/lib/marketplace/buyer-demand-workflow": {},
     "@/lib/marketplace/listing-workflow": {}, "@/app/admin/buyer-requirements/review-readiness": {},
@@ -167,7 +167,7 @@ test("all admin API handlers return JSON 401 for no session and 403 for a forbid
 
 test("middleware preserves admin page login redirect while letting API handlers return JSON", () => {
   let redirects = 0;
-  const middleware = loadSource<{ default: (request: unknown) => string }>("../../middleware.ts", {
+  const middleware = loadSource<{ default: (request: unknown) => string }>("../middleware.ts", {
     "next/server": { NextResponse: { next: () => "next" } },
     "@/lib/auth/server": { auth: { middleware: () => () => { redirects++; return "login"; } } },
   });
@@ -262,7 +262,7 @@ test("public demand query outages reject while successful empty queries remain e
   let configured = true;
   let fail = false;
   const queries = loadSource<typeof import("./neon/queries.ts")>("./neon/queries.ts", {
-    "next/cache": { unstable_cache: (fn: unknown) => fn }, "@/lib/neon/server": { getSqlIfConfigured: () => configured ? { query: async () => {
+    "@/lib/public-cache": { publicRead: (_tag: string, _key: string, read: unknown) => read }, "@/lib/neon/server": { getSqlIfConfigured: () => configured ? { query: async () => {
       if (fail) throw new Error("PRIVATE database failure");
       return [];
     } } : null },
@@ -477,7 +477,7 @@ test("admin API requires a valid expected version, rejects stale actions with 40
   let mutationWins = true;
   const route = loadSource<{ PATCH: (request: unknown, context: unknown) => Promise<{ status: number; headers: Record<string, string> }> }>("../app/api/admin/buyer-requirements/[id]/route.ts", {
     "next/server": { NextResponse: { json: (_body: unknown, options: { status?: number; headers: Record<string, string> }) => ({ status: options.status ?? 200, headers: options.headers }) } },
-    zod: { z }, "next/cache": { revalidatePath: () => {} },
+    zod: { z }, "next/cache": { revalidatePath: () => {} }, "@/lib/public-cache": { invalidatePublic: () => {} },
     "@/lib/auth/admin": { getSessionUser: async () => ({ id: "admin" }), isAdminUserAllowed: () => true },
     "@/lib/neon/marketplace": {
       getBuyerRequirement: async () => ({ id, status: "approved", updated_at: version }),
@@ -538,13 +538,13 @@ test("public demand SELECT is an explicit allowlist and sitemap limits exceed 10
   assert.doesNotMatch(getDemands, /unstable_cache|, 100\)/);
   const forbidden = ["buyer_requirement_id", "reviewed_by", "name", "phone", "line_id", "review_note", "preferred_locations", "purpose", "water_requirement", "special_requirements"];
   const queries = loadSource<typeof import("./neon/queries.ts")>("./neon/queries.ts", {
-    "next/cache": { unstable_cache: (fn: unknown) => fn },
+    "@/lib/public-cache": { publicRead: (_tag: string, _key: string, read: unknown) => read },
     "@/lib/neon/server": { getSqlIfConfigured: () => ({ query: async (sql: string, params: unknown[]) => {
       assert.match(sql, /d\.status = 'published' and d\.is_public = true/);
       assert.match(sql, /limit \$1 offset \$2/);
       receivedOffset = params[1];
       return Array.from({ length: Number(params[0]) }, (_, i) => ({
-        id: String(i), slug: `buyer-demand-${i}`, status: "published", is_public: true,
+        id: String(Number(params[1]) + i), slug: `buyer-demand-${Number(params[1]) + i}`, status: "published", is_public: true,
         published_at: "2026-10-01T00:00:00Z", size_min_rai: "0", max_price: "0", high_voltage: false,
         ...Object.fromEntries(forbidden.map((key) => [key, "PRIVATE"])),
       }));
@@ -558,10 +558,13 @@ test("public demand SELECT is an explicit allowlist and sitemap limits exceed 10
   assert.equal(demands[0].max_price, 0);
   assert.equal(demands[0].high_voltage, false);
   for (const demand of demands) for (const field of forbidden) assert.equal(Object.hasOwn(demand, field), false, field);
-  await queries.getActiveDemands(51, 250);
-  assert.equal(receivedOffset, 250);
-  await queries.getActiveDemands(51, -1);
+  // Paging is served from shared 500-row pages; the caller still gets exactly the rows it asked for.
+  const slugs = async (limit: number, offset: number) => Array.from(await queries.getActiveDemands(limit, offset), (row) => row.slug);
+  assert.deepEqual([(await slugs(51, 250))[0], (await slugs(51, 250)).length], ["buyer-demand-250", 51]);
   assert.equal(receivedOffset, 0);
+  assert.deepEqual([(await slugs(51, 480))[0], (await slugs(51, 480))[50]], ["buyer-demand-480", "buyer-demand-530"]);
+  assert.equal(receivedOffset, 500);
+  assert.equal((await slugs(51, -1))[0], "buyer-demand-0");
 });
 
 test("buyer limiter uses the shared decision and bounds the outage fallback with hashed identifiers", async () => {
@@ -671,7 +674,7 @@ test("persisted inventory rejects outages and strips reviewer identity while pre
     return [{ ...seed, verified_by: "private-reviewer", verification_status: "verified", review_note: "PRIVATE", province: seed.province }];
   } };
   const queries = loadSource<typeof import("./neon/queries.ts")>("./neon/queries.ts", {
-    "next/cache": { unstable_cache: (fn: unknown) => fn },
+    "@/lib/public-cache": { publicRead: (_tag: string, _key: string, read: unknown) => read },
     "@/lib/neon/server": { getSqlIfConfigured: () => configured ? sql : null },
     "@/lib/seed-listings": { SEED_PUBLIC_LISTINGS },
     "@/lib/marketplace/search-sort": searchSort,
@@ -722,7 +725,7 @@ test("buy-request options only come from persisted UUID provinces and fail close
     return [{ id: "00000000-0000-4000-8000-000000000001", slug: "rayong", name_th: "Rayong" }, { id: "seed-rayong", slug: "seed" }];
   };
   const queries = loadSource<typeof import("./neon/queries.ts")>("./neon/queries.ts", {
-    "next/cache": { unstable_cache: (fn: unknown) => fn }, "@/lib/neon/server": { getSqlIfConfigured: () => sql },
+    "@/lib/public-cache": { publicRead: (_tag: string, _key: string, read: unknown) => read }, "@/lib/neon/server": { getSqlIfConfigured: () => sql },
     "@/lib/seed-listings": { SEED_PUBLIC_LISTINGS }, "@/lib/marketplace/search-sort": {},
     "@/lib/marketplace/verification": {}, "@/lib/marketplace/search-filters": {},
   });

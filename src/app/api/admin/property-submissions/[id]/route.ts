@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { getSessionUser, isAdminUserAllowed } from "@/lib/auth/admin";
 import { canApplyAdminAction, publishReadinessIssues } from "@/lib/marketplace/listing-workflow";
+import { invalidatePublic } from "@/lib/public-cache";
 import { getReviewSubmission, publishSubmission, reviewSubmission, setPublishedPropertyStatus } from "@/lib/neon/marketplace";
 
 const actionSchema = z.object({
@@ -45,9 +46,9 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
 
     const result = action === "approve" || action === "reject"
       ? await reviewSubmission(id, action, note)
-      : action === "publish"
-        ? Boolean(await publishSubmission(id))
-        : await setPublishedPropertyStatus(id, action);
+      // Also on failure: the listing change commits before the site_stats update that follows it.
+      : await (action === "publish" ? publishSubmission(id).then(Boolean) : setPublishedPropertyStatus(id, action))
+        .finally(() => invalidatePublic("public-listings"));
     return result
       ? NextResponse.json({ ok: true })
       : NextResponse.json({ error: "สถานะปัจจุบันไม่รองรับคำสั่งนี้" }, { status: 409 });

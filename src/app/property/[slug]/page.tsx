@@ -57,7 +57,7 @@ export async function generateMetadata({ params }: { params: Promise<Params> }):
 }
 
 const highlightIcons = [Factory, Truck, ShieldCheck];
-export const revalidate = 60;
+export const revalidate = 3600;
 
 export function generateStaticParams() {
   return propertyDetails.map((property) => ({ slug: property.slug }));

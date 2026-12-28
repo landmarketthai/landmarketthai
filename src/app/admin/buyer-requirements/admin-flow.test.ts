@@ -34,7 +34,7 @@ test("admin API protects private reads and validates every lifecycle action with
   let fails = false;
   const modules = {
     "next/server": { NextResponse: { json: (body: unknown, options: { status?: number; headers: Record<string, string> }) => ({ body, status: options.status ?? 200, headers: options.headers }) } },
-    zod: { z }, "next/cache": { revalidatePath: () => {} },
+    zod: { z }, "next/cache": { revalidatePath: () => {} }, "@/lib/public-cache": { invalidatePublic: () => {} },
     "@/lib/auth/admin": { getSessionUser: async () => user, isAdminUserAllowed: () => allowed },
     "@/lib/marketplace/buyer-demand-workflow": { canApplyBuyerAction },
     "@/app/admin/buyer-requirements/review-readiness": readiness,
