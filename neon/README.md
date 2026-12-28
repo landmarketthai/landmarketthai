@@ -21,3 +21,17 @@ Public and CRM database writes run server-side through `@neondatabase/serverless
 ## Legacy Supabase
 
 The former Supabase project was paused. Application source code no longer imports Supabase clients or relies on Supabase environment variables. The old `supabase/schema.sql` is retained only as historical migration reference and must not be treated as the current production schema.
+
+## Public read cache
+
+Public pages read through `src/lib/public-cache.ts` (Next.js data cache, 1 hour; provinces 24 hours). Admin publish, sold, archive, relist and buyer-demand actions expire it immediately.
+
+Changes made directly in SQL (price edits, hiding a row, blog posts, provinces, withdrawn consent) do **not**. Expire the matching tag right after committing:
+
+```
+vercel cache dangerously-delete --tag public-listings,public-demands,public-posts,public-provinces
+```
+
+Without that, the old value can stay up to the TTL, and the first visitor after it can still see it once. Use `dangerously-delete` rather than `invalidate`: the latter serves the old value once more.
+
+`npm run test:cache` proves this against a real Next.js build and a local in-memory PostgreSQL. It needs `npm install --no-save @electric-sql/pglite`.

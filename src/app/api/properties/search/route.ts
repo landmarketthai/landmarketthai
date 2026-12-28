@@ -11,7 +11,8 @@ export async function GET(request: NextRequest) {
     const properties = await searchProperties(filters);
     return NextResponse.json(
       { properties },
-      { headers: { "Cache-Control": "public, s-maxage=30, stale-while-revalidate=120" } },
+      // Results come from the tagged data cache; a CDN copy would outlive a listing being hidden.
+      { headers: { "Cache-Control": "no-store" } },
     );
   } catch (error) {
     console.error("Property search error:", error);

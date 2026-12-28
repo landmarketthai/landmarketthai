@@ -133,7 +133,7 @@ test("sitemap omits empty scopes/content and uses only canonical listing URLs", 
 
 test("published-content availability drives navigation and archive indexing without client database reads", async () => {
   let published = false;
-  const modules = { react: { cache: (fn: unknown) => fn }, "next/cache": { unstable_cache: (fn: unknown) => fn }, "@/lib/neon/queries": {
+  const modules = { react: { cache: (fn: unknown) => fn }, "@/lib/public-cache": { publicRead: (_tag: string, _key: string, read: unknown) => read }, "@/lib/neon/queries": {
     getPublishedPosts: async () => published ? [{}] : [], getActiveDemands: async () => published ? [{}] : [],
   }, "@/components/demand/BuyerDemandList": { isPublishedDemand: () => true } };
   const availability = load<{ getPublicContentAvailability: () => Promise<{ blog: boolean; buyerDemand: boolean }> }>("./public-content.ts", modules);
@@ -261,9 +261,9 @@ test("flagship canonical page and metadata survive inventory outage", async () =
   }
 });
 
-test("availability outages preserve indexing and independent content state with 300s cache", async () => {
+test("availability outages preserve indexing and independent content state", async () => {
   const availability = load<{ getPublicContentAvailability: () => Promise<{ blog: boolean | null; buyerDemand: boolean | null }> }>("./public-content.ts", {
-    react: { cache: (fn: unknown) => fn }, "next/cache": { unstable_cache: (fn: unknown, keys: string[], options: { revalidate: number }) => { assert.equal(options.revalidate, 300); return fn; } },
+    react: { cache: (fn: unknown) => fn },
     "@/lib/neon/queries": { getPublishedPosts: async () => { throw new Error("DB outage"); }, getActiveDemands: async () => [] },
     "@/components/demand/BuyerDemandList": { isPublishedDemand: () => true },
   });
@@ -289,7 +289,7 @@ test("corrective Kabin migration is a single targeted idempotent-safe update", (
   assert.match(sql, /WHERE slug = '101-rai-kabin-buri';\s*$/);
   for (const assignment of ["size_rai = 101.055", "area_rai = 101", "area_ngan = 0", "area_sqwa = 22", "price_per_rai = 1500000", "total_price = 151582500"]) assert.ok(sql.includes(assignment));
   assert.match(read("../../db/migrations/20260929_marketplace_v2.sql"), /alter table lands alter column total_price drop expression/i);
-  assert.match(read("../app/sitemap.ts"), /export const revalidate = 300/);
+  assert.match(read("../app/sitemap.ts"), /export const revalidate = 3600/);
   assert.match(read("../app/sitemap.ts"), /shard when inventory approaches the limit/);
   assert.doesNotMatch(read("../app/sitemap.ts"), /force-dynamic|revalidate = 0/);
 });

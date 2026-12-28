@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { revalidatePath } from "next/cache";
+import { invalidatePublic } from "@/lib/public-cache";
 import { getSessionUser, isAdminUserAllowed } from "@/lib/auth/admin";
 import { applyBuyerAdminAction, getBuyerRequirement } from "@/lib/neon/marketplace";
 import { canApplyBuyerAction } from "@/lib/marketplace/buyer-demand-workflow";
@@ -49,7 +50,9 @@ export async function PATCH(request: NextRequest, { params }: Context) {
       const issues = parsed.data.action === "approve" ? buyerApprovalReadinessIssues(requirement) : buyerPublishReadinessIssues(requirement);
       if (issues.length) return NextResponse.json({ error: `${parsed.data.action === "approve" ? "ยังอนุมัติไม่ได้" : "ยังเผยแพร่ไม่ได้"}: ${issues.join(", ")}`, issues }, { status: 422, headers });
     }
-    const ok = await applyBuyerAdminAction(id, parsed.data.action, admin.id, parsed.data.expected_updated_at, parsed.data.note);
+    // Also on failure: a timeout can surface after the row was already hidden.
+    const ok = await applyBuyerAdminAction(id, parsed.data.action, admin.id, parsed.data.expected_updated_at, parsed.data.note)
+      .finally(() => invalidatePublic("public-demands"));
     if (!ok) return NextResponse.json({ error: "รายการนี้เปลี่ยนแปลงแล้ว กรุณาโหลดข้อมูลล่าสุดและตรวจสอบอีกครั้ง", code: "stale_update" }, { status: 409, headers });
     revalidatePath("/");
     revalidatePath("/buyer-demand");
