@@ -60,7 +60,9 @@ const mock = createServer(async (request, response) => {
     const member = /session_token=member/.test(request.headers.cookie ?? "");
     const user = { id: admin ? "admin" : "member", email: `${admin ? "admin" : "member"}@example.test`, emailVerified: true, name: admin ? "Admin" : "Member", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z" };
     const session = { id: "s", token: "t", userId: user.id, expiresAt: "2099-01-01T00:00:00Z", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z" };
-    return send(200, admin || member ? { user, session } : null);
+    // Returning from Google: the verifier plus the challenge cookie buys a session cookie.
+    const returning = request.url.includes("neon_auth_session_verifier=ok") && /session_challenge=x/.test(request.headers.cookie ?? "");
+    return send(200, admin || member || returning ? { user, session } : null, returning ? { "set-cookie": "__Secure-neon-auth.session_token=admin; Path=/; HttpOnly; Secure; SameSite=Lax" } : {});
   }
   const { query, params = [] } = JSON.parse(Buffer.concat(chunks).toString());
   queries.push(query);
@@ -75,7 +77,7 @@ const mock = createServer(async (request, response) => {
 await new Promise((done) => mock.listen(0, "127.0.0.1", done));
 const env = {
   ...process.env, MOCK_ORIGIN: `http://127.0.0.1:${mock.address().port}`, NODE_ENV: "production", NEXT_TELEMETRY_DISABLED: "1",
-  DATABASE_URL: "postgresql://mock:mock@db.mock.invalid/mock", NEON_AUTH_BASE_URL: "https://auth.mock.invalid/auth",
+  DATABASE_URL: "postgresql://mock:mock@db.mock.invalid/mock", NEON_AUTH_BASE_URL: `http://127.0.0.1:${mock.address().port}/auth`, // direct: middleware runs in a sandbox the preload cannot patch
   NEON_AUTH_COOKIE_SECRET: "integration-test-only-secret-0123456789", ADMIN_EMAILS: "admin@example.test",
   NODE_OPTIONS: `--import ${pathToFileURL(join(here, "public-cache-preload.mjs")).href}`,
 };
@@ -196,6 +198,15 @@ async function verify() {
       assert.equal((await get("/api/admin/buyer-requirements", headers)).status, status);
       assert.equal(await patch(`/api/admin/property-submissions/${ids.visible}`, { action: "archive" }, headers), status);
     }
+  });
+
+  await check("returning from Google exchanges the verifier for a session and opens the admin page", async () => {
+    const back = await get("/admin/properties?neon_auth_session_verifier=ok", { cookie: "__Secure-neon-auth.session_challenge=x" });
+    assert.equal(back.status, 307);
+    assert.equal(new URL(back.headers.get("location"), origin).pathname + new URL(back.headers.get("location"), origin).search, "/admin/properties");
+    assert.ok(back.headers.getSetCookie().some((cookie) => cookie.startsWith("__Secure-neon-auth.session_token=admin")));
+    assert.equal((await get("/admin/properties", { cookie: admin.cookie })).status, 200);
+    assert.match((await get("/admin/properties")).headers.get("location"), /\/login/);
   });
 
   await check("archive removes the listing everywhere on the next request, and relist restores it", async () => {
